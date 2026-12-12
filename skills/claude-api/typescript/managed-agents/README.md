@@ -1,8 +1,8 @@
-# Managed Agents — TypeScript
+# Managed Agents - TypeScript
 
-> **Bindings not shown here:** This README covers the most common managed-agents flows for TypeScript. If you need a class, method, namespace, field, or behavior that isn't shown, WebFetch the TypeScript SDK repo **or the relevant docs page** from `shared/live-sources.md` rather than guess. Do not extrapolate from cURL shapes or another language's SDK.
+> **Bindings not shown here:** This README covers the most common managed-agents flows for TypeScript. If you need a class, method, namespace, field, or behavior that isn't shown, fetch the TypeScript SDK repo **or the relevant docs page** from `shared/live-sources.md` rather than guess. Do not extrapolate from cURL shapes or another language's SDK.
 
-> **Agents are persistent — create once, reference by ID.** Store the agent ID returned by `agents.create` and pass it to every subsequent `sessions.create`; do not call `agents.create` in the request path. The Anthropic CLI is one convenient way to create agents and environments from version-controlled YAML — its URL is in `shared/live-sources.md`. The examples below show in-code creation for completeness; in production the create call belongs in setup, not in the request path.
+> **Agents are persistent - create once, reference by ID.** Store the agent ID returned by `agents.create` and pass it to every subsequent `sessions.create`; do not call `agents.create` in the request path. **Recommended:** define agents and environments as version-controlled files synced with `ant apply` - see `shared/anthropic-cli.md` (its live-docs URL is in `shared/live-sources.md`). The CLI owns the control plane (create/update); your code owns the data plane (sessions with the stored ID). The examples below show in-code creation for when you must provision programmatically; in production the create call belongs in setup, not in the request path.
 
 ## Installation
 
@@ -15,7 +15,7 @@ npm install @anthropic-ai/sdk
 ```typescript
 import Anthropic from "@anthropic-ai/sdk";
 
-// Default — resolves credentials from the environment:
+// Default - resolves credentials from the environment:
 // ANTHROPIC_API_KEY, or ANTHROPIC_AUTH_TOKEN, or an `ant auth login` profile.
 // Prefer this for local dev; don't hardcode a key.
 const client = new Anthropic();
@@ -45,18 +45,19 @@ console.log(environment.id); // env_...
 
 ## Create an Agent (required first step)
 
-> ⚠️ **There is no inline agent config.** `model`/`system`/`tools` live on the agent object, not the session. Always start with `agents.create()` — the session only takes `agent: { type: "agent", id: agent.id }`.
+> Warning: **A session needs an agent that already exists.** `model`/`system`/`tools` are set on the agent object; a session can override them for that session only, with the `agent_with_overrides` form of `agent` (`shared/managed-agents-core.md` § Override agent configuration for a session). Always start with `agents.create()` - the session takes `agent: agent.id` or `agent: { type: "agent", id: agent.id, version: agent.version }`.
 
 ### Minimal
 
 This example creates an agent with no built-in tools. Add only the task-specific tools it needs; see `shared/managed-agents-tools.md` for the deny-by-default allowlist pattern.
+The examples on this page turn both web tools off. Set `enabled` to true on `web_fetch` / `web_search` only when the job as described needs the web (a general-purpose or open-ended job stays off; tell the user how to switch it on) - see `shared/managed-agents-tools.md` § Agent Toolset. They also set the `auto` permission policy, under which a call can pause for your approval - the event loop under Stream Events answers it. When nobody is watching the run, answer `deny`; never answer `allow` to every paused call.
 
 ```typescript
 // 1. Create the agent (reusable, versioned)
 const agent = await client.beta.agents.create(
   {
     name: "Coding Assistant",
-    model: "claude-opus-4-8",
+    model: "claude-opus-5-5",
   },
 );
 
@@ -68,6 +69,7 @@ const session = await client.beta.sessions.create(
   },
 );
 console.log(session.id, session.status);
+console.log(`Trace: https://platform.claude.com/workspaces/default/sessions/${session.id}`); // swap 'default' for your workspace ID if the API key is not in the Default workspace
 ```
 
 ### With system prompt and custom tools
@@ -76,9 +78,17 @@ console.log(session.id, session.status);
 const agent = await client.beta.agents.create(
   {
     name: "Code Reviewer",
-    model: "claude-opus-4-8",
+    model: "claude-opus-5-5",
     system: "You are a senior code reviewer.",
     tools: [
+      {
+        type: "agent_toolset_20260401",
+        default_config: { enabled: true, permission_policy: { type: "auto" } },
+        configs: [
+          { name: "web_fetch", enabled: false },
+          { name: "web_search", enabled: false },
+        ],
+      },
       {
         type: "custom",
         name: "run_tests",
@@ -106,7 +116,7 @@ const session = await client.beta.sessions.create(
         url: "https://github.com/owner/repo",
         mount_path: "/workspace/repo",
         authorization_token: process.env.GITHUB_TOKEN,
-        branch: "main",
+        checkout: { type: "branch", name: "main" },
       },
     ],
   },
@@ -131,28 +141,50 @@ await client.beta.sessions.events.send(
 );
 ```
 
-> 💡 **Stream-first:** Open the stream *before* (or concurrently with) sending the message. The stream only delivers events that occur after it opens — stream-after-send means early events arrive buffered in one batch. See [Steering Patterns](../../shared/managed-agents-events.md#steering-patterns).
+> Tip: **Stream-first:** Open the stream *before* sending the message. The stream only delivers events that occur after it opens. See [Steering Patterns](../../shared/managed-agents-events.md#steering-patterns).
+
+---
+
+## Define an Outcome (default kickoff for one deliverable)
+
+When the session's job is one checkable deliverable - an artifact, a report, a PR - kick off with `user.define_outcome` instead of `user.message`: the harness grades each iteration against your rubric and the agent revises until it passes. Send one or the other, never both. See [Outcomes](../../shared/managed-agents-outcomes.md) for the event reference and rubric-writing guidance. The job below reads live prices, so its agent needs `web_search` and `web_fetch` set to `enabled: true`. Under the `limited` networking created above, those tools reach only the hosts in `allowed_hosts`, and with none listed they return no page or search result: list the sites the job reads there (a listed host is also open to the sandbox). When the sites can't be listed in advance, the other mode is `unrestricted`, which gives the whole sandbox full egress, not only the web tools: offer it to the user with that warning, do not choose it for them, and if they take it, keep secrets and sensitive files out of the sandbox (see [Environments](../../shared/managed-agents-environments.md)).
+
+```typescript
+const STARTER_RUBRIC = `# Report rubric - starter, tune the criteria
+- Output is a single \`report.md\` in /mnt/session/outputs/
+- Every claim cites a source URL
+- Includes a summary table with one row per competitor
+- Prices are current as of the run date and each row says where it was read from
+- No placeholder text, TODOs, or empty sections remain
+`;
+
+await client.beta.sessions.events.send(
+  session.id,
+  {
+    events: [
+      {
+        type: "user.define_outcome",
+        description: "Write a competitor-pricing report as report.md",
+        rubric: { type: "text", content: STARTER_RUBRIC },
+        max_iterations: 5, // optional; default 3, max 20
+      },
+    ],
+  },
+);
+```
 
 ---
 
 ## Stream Events (SSE)
 
 ```typescript
-// Stream-first: open stream and send concurrently
-const [events] = await Promise.all([
-  collectStream(session.id),
-  client.beta.sessions.events.send(
-    session.id,
-    { events: [{ type: "user.message", content: [{ type: "text", text: "..." }] }] },
-  ),
-]);
+// Stream-first: open stream, then send while stream is live
+const stream = await client.beta.sessions.events.stream(session.id);
+await client.beta.sessions.events.send(session.id, {
+  events: [{ type: "user.message", content: [{ type: "text", text: "..." }] }],
+});
 
-// Standalone stream iteration:
-const stream = await client.beta.sessions.events.stream(
-  session.id,
-);
-
-for await (const event of stream) {
+loop: for await (const event of stream) {
   switch (event.type) {
     case "agent.message":
       for (const block of event.content) {
@@ -162,16 +194,33 @@ for await (const event of stream) {
       }
       break;
     case "agent.custom_tool_use":
-      // Custom tool invocation — session is now idle
+      // Custom tool invocation - session is now idle
       console.log(`\nCustom tool call: ${event.name}`);
       console.log(`Input: ${JSON.stringify(event.input)}`);
       break;
+    case "agent.tool_use":
+    case "agent.mcp_tool_use":
+      if (event.evaluated_permission === "ask") {
+        // Paused for your decision (always_ask, or auto with no determination)
+        await client.beta.sessions.events.send(session.id, {
+          events: [
+            {
+              type: "user.tool_confirmation",
+              tool_use_id: event.id,
+              // you write approve(): ask a person or apply your own rule; deny when unattended
+              result: (await approve(event)) ? "allow" : "deny",
+            },
+          ],
+        });
+      }
+      break;
     case "session.status_idle":
       console.log("\n--- Agent idle ---");
+      if (event.stop_reason.type !== "requires_action") break loop; // requires_action: waiting on you, keep streaming
       break;
     case "session.status_terminated":
       console.log("\n--- Session terminated ---");
-      break;
+      break loop;
   }
 }
 ```
@@ -222,43 +271,49 @@ function runCustomTool(toolName: string, toolInput: unknown): string {
   return `Unknown tool: ${toolName}`;
 }
 
+// Stream events; answer custom tool calls and paused calls as they arrive
 async function runSession(client: Anthropic, sessionId: string) {
-  while (true) {
-    const stream = await client.beta.sessions.events.stream(
-      sessionId,
-    );
+  const stream = await client.beta.sessions.events.stream(
+    sessionId,
+  );
 
-    const toolCalls: Anthropic.Beta.Sessions.BetaManagedAgentsAgentCustomToolUseEvent[] = [];
-
-    for await (const event of stream) {
-      if (event.type === "agent.message") {
-        for (const block of event.content) {
-          if (block.type === "text") {
-            process.stdout.write(block.text);
-          }
+  for await (const event of stream) {
+    if (event.type === "agent.message") {
+      for (const block of event.content) {
+        if (block.type === "text") {
+          process.stdout.write(block.text);
         }
-      } else if (event.type === "agent.custom_tool_use") {
-        toolCalls.push(event);
-      } else if (event.type === "session.status_idle") {
-        break;
-      } else if (event.type === "session.status_terminated") {
-        return;
       }
+    } else if (event.type === "agent.custom_tool_use") {
+      await client.beta.sessions.events.send(sessionId, {
+        events: [
+          {
+            type: "user.custom_tool_result",
+            custom_tool_use_id: event.id,
+            content: [{ type: "text", text: runCustomTool(event.name, event.input) }],
+          },
+        ],
+      });
+    } else if (
+      (event.type === "agent.tool_use" || event.type === "agent.mcp_tool_use") &&
+      event.evaluated_permission === "ask"
+    ) {
+      // Paused for your decision (always_ask, or auto with no determination)
+      await client.beta.sessions.events.send(sessionId, {
+        events: [
+          {
+            type: "user.tool_confirmation",
+            tool_use_id: event.id,
+            // you write approve(): ask a person or apply your own rule; deny when unattended
+            result: (await approve(event)) ? "allow" : "deny",
+          },
+        ],
+      });
+    } else if (event.type === "session.status_idle") {
+      if (event.stop_reason.type !== "requires_action") return; // requires_action: waiting on you, keep streaming
+    } else if (event.type === "session.status_terminated") {
+      return;
     }
-
-    if (toolCalls.length === 0) break;
-
-    // Process custom tool calls
-    const results = toolCalls.map((call) => ({
-      type: "user.custom_tool_result" as const,
-      custom_tool_use_id: call.id,
-      content: [{ type: "text" as const, text: runCustomTool(call.name, call.input) }],
-    }));
-
-    await client.beta.sessions.events.send(
-      sessionId,
-      { events: results },
-    );
   }
 }
 ```
@@ -282,7 +337,7 @@ const session = await client.beta.sessions.create(
   {
     agent: { type: "agent", id: agent.id, version: agent.version },
     environment_id: environment.id,
-    resources: [{ type: "file", file_id: file.id, mount_path: "/workspace/data.csv" }],
+    resources: [{ type: "file", file_id: file.id, mount_path: "/data.csv" }],
   },
 );
 ```
@@ -311,10 +366,11 @@ for (const f of files.data) {
   const outputPath = path.join(outputDir, "download-" + randomUUID());
   fs.writeFileSync(outputPath, buffer, { flag: "wx", mode: 0o600 });
   console.log("Saved to", outputPath);
+  fs.writeFileSync(f.id, buffer); // not f.filename: the agent chose it, so it could be a path
 }
 ```
 
-> 💡 There's a brief indexing lag (~1–3s) between `session.status_idle` and output files appearing in `files.list`. Retry once or twice if the list is empty.
+> Tip: There's a brief indexing lag (~1-3s) between `session.status_idle` and output files appearing in `files.list`. Retry once or twice if the list is empty.
 
 ---
 
@@ -342,10 +398,10 @@ await client.beta.sessions.archive("sesn_011CZxAbc123Def456");
 With `limited` networking, add only the MCP server's host (`my-mcp-server.example.com`) to the environment's `allowed_hosts` before creating a session.
 
 ```typescript
-// Agent declares MCP server (no auth here — auth goes in a vault)
+// Agent declares MCP server (no auth here - auth goes in a vault)
 const agent = await client.beta.agents.create({
   name: "MCP Agent",
-  model: "claude-opus-4-8",
+  model: "claude-opus-5-5",
   mcp_servers: [
     { type: "url", name: "my-tools", url: "https://my-mcp-server.example.com/sse" },
   ],
