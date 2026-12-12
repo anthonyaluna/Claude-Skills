@@ -69,7 +69,12 @@ class LibreOfficeMacroProfileTests(unittest.TestCase):
                     with patch.object(
                         module.subprocess, "run"
                     ) as run, patch.object(module, "get_soffice_env", return_value={}):
-                        self.assertFalse(getattr(module, setup_name)(profile_dir))
+                        setup_result = getattr(module, setup_name)(profile_dir)
+                        if module is self.xlsx:
+                            self.assertIsNone(setup_result[0])
+                            self.assertIn("empty", setup_result[1])
+                        else:
+                            self.assertFalse(setup_result)
                         run.assert_not_called()
 
                     self.assertEqual(macro_file.read_text(), malicious_macro)
@@ -77,9 +82,18 @@ class LibreOfficeMacroProfileTests(unittest.TestCase):
     def test_xlsx_timeout_is_reported_as_an_error(self):
         with tempfile.TemporaryDirectory() as work_dir:
             source = Path(work_dir) / "input.xlsx"
-            source.touch()
+            from openpyxl import Workbook
+
+            workbook = Workbook()
+            workbook.active["A1"] = 1
+            workbook.active["A2"] = "=A1+1"
+            workbook.save(source)
             with (
-                patch.object(self.xlsx, "setup_libreoffice_macro", return_value=True),
+                patch.object(
+                    self.xlsx,
+                    "setup_libreoffice_macro",
+                    return_value=(source.as_uri(), None),
+                ),
                 patch.object(self.xlsx.platform, "system", return_value="Linux"),
                 patch.object(
                     self.xlsx.subprocess, "run",
@@ -124,20 +138,33 @@ class LibreOfficeMacroProfileTests(unittest.TestCase):
     def test_zero_exit_without_confirmation_does_not_accept_xlsx(self):
         with tempfile.TemporaryDirectory() as work_dir:
             source = Path(work_dir) / "input.xlsx"
-            source.touch()
+            from openpyxl import Workbook
+
+            workbook = Workbook()
+            workbook.active["A1"] = 1
+            workbook.active["A2"] = "=A1+1"
+            workbook.save(source)
             with (
-                patch.object(self.xlsx, "setup_libreoffice_macro", return_value=True),
+                patch.object(
+                    self.xlsx,
+                    "setup_libreoffice_macro",
+                    return_value=(source.as_uri(), None),
+                ),
+                patch.object(self.xlsx.platform, "system", return_value="Windows"),
                 patch.object(self.xlsx.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)),
             ):
                 result = self.xlsx.recalc(str(source))
-            self.assertIn("did not confirm", result["error"])
+            self.assertIn("receipt", result["error"])
 
     def test_xlsx_recalc_uses_private_profile_for_setup_and_macro(self):
         with tempfile.TemporaryDirectory() as work_dir:
             workbook_path = Path(work_dir) / "input.xlsx"
             from openpyxl import Workbook
 
-            Workbook().save(workbook_path)
+            workbook = Workbook()
+            workbook.active["A1"] = 1
+            workbook.active["A2"] = "=A1+1"
+            workbook.save(workbook_path)
 
             real_temp_directory = tempfile.TemporaryDirectory
             profiles = []
@@ -149,7 +176,7 @@ class LibreOfficeMacroProfileTests(unittest.TestCase):
                 return profile
 
             def fake_run(command, **kwargs):
-                profile_dir = profiles[-1]
+                profile_dir = profiles[-1] / "profile"
                 self.assertIn(profile_flag(profile_dir), command)
                 if os.name != "nt":
                     self.assertEqual(stat.S_IMODE(profile_dir.stat().st_mode), 0o700)
@@ -158,11 +185,13 @@ class LibreOfficeMacroProfileTests(unittest.TestCase):
                 )
                 if "--terminate_after_init" in command:
                     self.assertFalse(macro_file.exists())
+                    macro_file.parent.mkdir(parents=True)
                 else:
                     self.assertEqual(
                         macro_file.read_text(), self.xlsx.RECALCULATE_MACRO
                     )
                     Path(kwargs["env"]["CLAUDE_SKILL_OFFICE_RECEIPT"]).write_text("saved\n")
+                    Path(command[-1]).touch()
                 calls.append((list(command), profile_dir))
                 return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
 
@@ -180,8 +209,8 @@ class LibreOfficeMacroProfileTests(unittest.TestCase):
                 first_result = self.xlsx.recalc(str(workbook_path))
                 second_result = self.xlsx.recalc(str(workbook_path))
 
-            self.assertEqual(first_result["status"], "success")
-            self.assertEqual(first_result["total_formulas"], 0)
+            self.assertEqual(first_result.get("status"), "success", first_result)
+            self.assertEqual(first_result["total_formulas"], 1)
             self.assertEqual(second_result["status"], "success")
             self.assertEqual(len(profiles), 2)
             self.assertNotEqual(profiles[0], profiles[1])
@@ -199,10 +228,10 @@ class LibreOfficeMacroProfileTests(unittest.TestCase):
                     [
                         "soffice",
                         "--headless",
-                        profile_flag(profile_dir),
                         "--norestore",
+                        profile_flag(profile_dir),
                         XLSX_SCRIPT_URI,
-                        str(workbook_path.absolute()),
+                        str(profile_dir.parent / "copy" / workbook_path.name),
                     ],
                 )
 

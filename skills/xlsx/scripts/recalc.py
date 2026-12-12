@@ -75,6 +75,12 @@ def _stamp(path):
 
 
 def setup_libreoffice_macro(profile_dir: Path, timeout=30):
+    profile_dir = Path(profile_dir)
+    try:
+        if any(profile_dir.iterdir()):
+            return None, "LibreOffice profile directory must be empty; refusing to reuse it"
+    except OSError as e:
+        return None, f"Could not inspect LibreOffice profile directory: {e}"
     url = profile_dir.as_uri()
     try:
         run_soffice(
