@@ -26,13 +26,7 @@ import zipfile
 from pathlib import Path
 from xml.parsers import expat
 
-try:
-    from office.soffice import get_soffice_env, run_soffice
-except ImportError:  # Keep the script loadable with the lightweight test stub.
-    from office.soffice import get_soffice_env
-
-    def run_soffice(args, **kwargs):
-        return subprocess.run(["soffice"] + list(args), env=get_soffice_env(), **kwargs)
+from office.soffice import get_soffice_env, run_soffice
 
 MACRO_FILENAME = "Module1.xba"
 SOFFICE_MISSING = "soffice not found on PATH; LibreOffice is required to recalculate"

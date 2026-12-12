@@ -28,6 +28,9 @@ def load_script(name, path):
     office_package.__path__ = []
     soffice_module = ModuleType("office.soffice")
     soffice_module.get_soffice_env = lambda: {}
+    soffice_module.run_soffice = lambda args, **kwargs: subprocess.run(
+        ["soffice"] + list(args), env=soffice_module.get_soffice_env(), **kwargs
+    )
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     with patch.dict(
